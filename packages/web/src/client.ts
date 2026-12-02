@@ -2749,6 +2749,10 @@ export function hydrate(code, element, options = {}) {
   // Part of the root's scope with registry/gather: captured per boundary
   // above, and reinstalled around this root's deferred render below.
   sharedConfig.scheduleResume = options.schedule;
+  if (options.schedule) {
+    heldRt = resolveHeld;
+    sharedConfig.holdRange = holdRange;
+  }
   sharedConfig.hydrating = true;
   if ("_SOLID_DEV_") {
     sharedConfig.verifyHydration = () => {
@@ -3334,6 +3338,7 @@ function eventHandler(e, container, state) {
 
 function insertExpression(parent, value, current, marker) {
   if ("_SOLID_DEV_") tagElement(parent);
+  if (heldRt !== null) value = heldRt(value, current);
   if (hydrationRt !== null && isHydrating(parent)) {
     // A hydrating render is a claim pass, not a mutation pass — but the
     // caller's `current` bookkeeping must stay HONEST about what the DOM
@@ -3497,6 +3502,59 @@ function insertExpression(parent, value, current, marker) {
   // Installed by `writeSelectValue` (#3928). Absent until a select value
   // misses, so apps that never bind one keep a null check here.
   selectInsert && selectInsert(parent);
+  return value;
+}
+
+// Installed by hydrate() when it is given a `schedule`; null otherwise, so
+// an insert pays one null check.
+//
+// The invariant: while a boundary of a scheduled root waits to claim its
+// server nodes, its value in the enclosing insert is those nodes. The
+// boundary cannot name them before it claims, so it returns a placeholder
+// (`holdRange`) and each insert pass swaps the placeholder for the nodes the
+// region already tracks under the boundary's id. Every pass, claiming or
+// not, then sees the range as present at the boundary's own position, so a
+// re-run for an unrelated reason neither removes it nor reorders around it;
+// the resume returns the same nodes and the swap stops. A disposed boundary
+// leaves the value, and its range reconciles away with it.
+//
+// The range runs from the first to the last tracked element keyed under the
+// id (ids are prefix-free). Text ahead of the first or after the last is
+// not recognized as the boundary's.
+let heldRt = null;
+function holdRange(id) {
+  const slot = document.createTextNode("");
+  slot._$hb = id;
+  return slot;
+}
+function heldRange(id, current) {
+  if (!Array.isArray(current)) current = current && current.nodeType ? [current] : [];
+  let first = -1,
+    last = -1;
+  for (let i = 0; i < current.length; i++) {
+    const node = current[i];
+    const key = node && node.nodeType === 1 && node.getAttribute("_hk");
+    if (key && key.startsWith(id)) {
+      if (first === -1) first = i;
+      last = i;
+    }
+  }
+  return first === -1 ? [] : current.slice(first, last + 1);
+}
+function resolveHeld(value, current) {
+  // Placeholders exist only while a boundary is pending.
+  if (value == null || !sharedConfig.boundaryScopes.size) return value;
+  if (!Array.isArray(value))
+    return value._$hb === undefined ? value : heldRange(value._$hb, current);
+  for (let i = 0; i < value.length; i++) {
+    const item = value[i];
+    const id = item == null ? undefined : item._$hb;
+    if (id !== undefined) {
+      const range = heldRange(id, current);
+      value.splice(i, 1, ...range);
+      i += range.length - 1;
+    }
+  }
   return value;
 }
 

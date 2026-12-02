@@ -176,6 +176,14 @@ type SharedConfig = {
    * @internal
    */
   scheduleResume?: (run: () => void, id: string) => void;
+  /**
+   * Installed with the first `scheduleResume`. Returns what a boundary of a
+   * scheduled root renders while its server nodes wait to be claimed: a
+   * placeholder the DOM runtime's insert reads as those nodes.
+   *
+   * @internal
+   */
+  holdRange?: (id: string) => unknown;
   cleanupFragment?: (id: string) => void;
   loadModuleAssets?: (mapping: Record<string, string>) => Promise<void> | undefined;
   registry?: Map<string, object>;
@@ -2940,6 +2948,14 @@ function reportAssetFailure(err: any) {
   console.error("Hydration module preload failed; rendering boundary content on the client:", err);
 }
 
+// What a boundary renders while its content sits unclaimed in the DOM. With
+// a schedule the wait is open-ended, so the boundary keeps its place in the
+// enclosing insert (`sharedConfig.holdRange`); without one it renders
+// nothing, as it always has.
+function heldContent(id: string): any {
+  return sharedConfig.scheduleResume ? sharedConfig.holdRange?.(id) : undefined;
+}
+
 function scheduleResumeAfterAssets(
   id: string,
   resume: (shouldHydrate?: boolean | 0) => void,
@@ -3033,7 +3049,7 @@ function hydratedCreateLoadingBoundary<T, U>(
           settledSerializationResumeQueued = true;
           const [, resume] = initBoundaryResume(o, id);
           scheduleResumeAfterAssets(id, resume, assetPromise);
-          return undefined;
+          return heldContent(id);
         }
         // Already settled: the server rendered content and it is in the DOM.
         // Hydrate straight through — the fallback only hydrates when it is
@@ -3147,7 +3163,7 @@ function hydratedCreateLoadingBoundary<T, U>(
           return undefined;
         }
         scheduleResumeAfterAssets(id, resume, assetPromise);
-        return undefined;
+        return heldContent(id);
       }
 
       // The fragment is still streaming, and global hydration may already
@@ -3205,13 +3221,13 @@ function hydratedCreateLoadingBoundary<T, U>(
           resume(false);
         }
       );
-      return undefined;
+      return heldContent(id);
     }
     if (defer) {
       yielded = true;
       const [, resume] = initBoundaryResume(o, id);
       resume();
-      return undefined;
+      return heldContent(id);
     }
     return coreLoadingBoundary(fn, fallback, options);
   }) as unknown as Accessor<T | U>;
