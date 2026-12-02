@@ -2741,10 +2741,13 @@ export function hydrate(code, element, options = {}) {
     if (sharedConfig.registry)
       sharedConfig.boundaryScopes.set(id, {
         registry: sharedConfig.registry,
-        gather: sharedConfig.gather
+        gather: sharedConfig.gather,
+        schedule: sharedConfig.scheduleResume
       });
   };
   // Unconditional: a root without the option must not inherit another root's.
+  // Part of the root's scope with registry/gather: captured per boundary
+  // above, and reinstalled around this root's deferred render below.
   sharedConfig.scheduleResume = options.schedule;
   sharedConfig.hydrating = true;
   if ("_SOLID_DEV_") {
@@ -2789,8 +2792,10 @@ export function hydrate(code, element, options = {}) {
       let disposer;
       p.then(
         () => {
+          const live = sharedConfig.scheduleResume;
           sharedConfig.registry = registry;
           sharedConfig.gather = gather;
+          sharedConfig.scheduleResume = options.schedule;
           sharedConfig.hydrating = true;
           syncPassDepth++;
           try {
@@ -2798,6 +2803,7 @@ export function hydrate(code, element, options = {}) {
           } finally {
             syncPassDepth--;
             sharedConfig.hydrating = false;
+            sharedConfig.scheduleResume = live;
             release?.();
           }
         },

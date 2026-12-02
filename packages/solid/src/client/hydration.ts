@@ -139,6 +139,12 @@ export const NoHydrateContext: Context<boolean> = {
   defaultValue: false
 };
 
+type BoundaryScope = {
+  registry?: Map<string, object>;
+  gather?: (key: string) => void;
+  schedule?: (run: () => void, id: string) => void;
+};
+
 type SharedConfig = {
   hydrating: boolean;
   resources?: { [key: string]: any };
@@ -153,7 +159,7 @@ type SharedConfig = {
    * registered under, not whichever root hydrated last (#2917). Entries are
    * removed when the boundary's pending count releases.
    */
-  boundaryScopes?: Map<string, { registry?: Map<string, object>; gather?: (key: string) => void }>;
+  boundaryScopes?: Map<string, BoundaryScope>;
   captureBoundaryScope?: (id: string) => void;
   /**
    * Opt-in resume scheduler, installed by the DOM runtime's hydrate() when
@@ -163,6 +169,9 @@ type SharedConfig = {
    * `run` to call later, outside any reactive computation. `id` is the
    * boundary's hydration id: every `_hk` key under the boundary starts with
    * it. Absent means resumes run where they always have.
+   *
+   * Per root, like `registry` and `gather`: live for the root's own pass,
+   * and reinstalled from a boundary's captured scope for its resume window.
    *
    * @internal
    */
@@ -2373,11 +2382,12 @@ function createBoundaryTrigger(): () => void {
 function hydrateWindow<T>(
   id: string | undefined,
   fn: () => T,
-  scope?: { registry?: Map<string, object>; gather?: (key: string) => void },
+  scope?: BoundaryScope,
   o: Owner | null = getOwner()
 ): T {
   const prevRegistry = sharedConfig.registry;
   const prevGather = sharedConfig.gather;
+  const prevSchedule = sharedConfig.scheduleResume;
   const prevHydrating = _hydratingValue;
   const prevClaim = _claimOwner;
   const own = !_snapshotRootOwner && o;
@@ -2385,6 +2395,9 @@ function hydrateWindow<T>(
   if (scope) {
     sharedConfig.registry = scope.registry;
     sharedConfig.gather = scope.gather;
+    // A scope without one (an adopted frame's) hydrates straight through
+    // rather than join whichever root's schedule is live.
+    sharedConfig.scheduleResume = scope.schedule;
   }
   try {
     if (id) sharedConfig.gather?.(id);
@@ -2404,6 +2417,7 @@ function hydrateWindow<T>(
     if (scope) {
       sharedConfig.registry = prevRegistry;
       sharedConfig.gather = prevGather;
+      sharedConfig.scheduleResume = prevSchedule;
     }
     if (own) {
       _snapshotRootOwner = null;
@@ -2523,8 +2537,8 @@ function initBoundaryResume(
     if (release()) checkHydrationComplete();
   });
   const set = createBoundaryTrigger();
-  // Read at registration: another hydrate() root can replace the live one
-  // before this boundary resumes, as with the registry pair above.
+  // Read at registration, with the scope captured above: the registering
+  // root's schedule is the live one here.
   const schedule = sharedConfig.scheduleResume;
   const resume = (shouldHydrate?: boolean | 0) =>
     resumeBoundaryHydration(o, id, set, release, shouldHydrate);
