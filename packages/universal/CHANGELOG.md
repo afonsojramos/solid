@@ -1,5 +1,18 @@
 # @solidjs/universal
 
+## 2.0.5
+
+### Patch Changes
+
+- Updated dependencies [a3df43a]
+- Updated dependencies [91260dc]
+- Updated dependencies [00fba00]
+- Updated dependencies [a50909b]
+- Updated dependencies [0b703b4]
+- Updated dependencies [a50909b]
+- Updated dependencies [1465dfd]
+  - solid-js@2.0.5
+
 ## 2.0.4
 
 ### Patch Changes

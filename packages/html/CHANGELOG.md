@@ -1,5 +1,20 @@
 # @solidjs/html
 
+## 2.0.3
+
+### Patch Changes
+
+- 7aed9cb: Preserve nested children when a tagged component copies its props with object spread or `Object.assign`.
+- Updated dependencies [caba92a]
+- Updated dependencies [91260dc]
+- Updated dependencies [cbc14c8]
+- Updated dependencies [8fa0476]
+- Updated dependencies [4752ff1]
+- Updated dependencies [8fa0476]
+- Updated dependencies [b72a531]
+- Updated dependencies [c787ec8]
+  - @solidjs/web@2.0.5
+
 ## 2.0.2
 
 ### Patch Changes
