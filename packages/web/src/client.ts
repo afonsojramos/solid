@@ -2536,6 +2536,81 @@ function loadModuleAssets(mapping) {
 let syncPassDepth = 0;
 
 /**
+ * Receives each deferred `<Loading>` boundary's `resume` during hydration and
+ * decides when to call it. `id` is the boundary's hydration id; the `_hk`
+ * attribute of every element inside the boundary starts with it.
+ * @experimental
+ */
+export type HydrationSchedule = (resume: () => void, id: string) => void;
+
+/**
+ * A `schedule` for `hydrate()` that resumes `<Loading>` boundaries in
+ * document order, in main-thread tasks of about `budget` milliseconds
+ * (default 5), yielding between tasks so the browser can handle input and
+ * paint. A boundary the user has clicked or typed in resumes first.
+ *
+ * A boundary's content is one unit of work: a boundary that takes longer
+ * than the budget is not interrupted.
+ *
+ * @example
+ * ```ts
+ * hydrate(() => <App />, document, { schedule: yieldingHydration() });
+ * ```
+ * @experimental
+ */
+export function yieldingHydration(options?: { budget?: number }): HydrationSchedule;
+
+export function yieldingHydration(options = {}) {
+  const budget = options.budget ?? 5;
+  const queue = [];
+  let waiting = false;
+  const sched = globalThis.scheduler;
+  // scheduler.yield() resumes ahead of other queued tasks but behind input
+  // and rendering; a MessageChannel task is not clamped like nested timers.
+  let request;
+  if (sched && sched.yield) request = () => sched.yield().then(drain);
+  else if (typeof MessageChannel === "function") {
+    const channel = new MessageChannel();
+    channel.port1.onmessage = drain;
+    request = () => channel.port2.postMessage(0);
+  } else request = () => setTimeout(drain);
+  // The bootstrap script queues early events as [element, event] under the
+  // nearest `_hk` element. Hydration ids are prefix-free paths, so a queued
+  // boundary contains that element exactly when its id starts the key.
+  function interacted() {
+    const events = globalThis._$HY && globalThis._$HY.events;
+    if (events)
+      for (let i = 0; i < events.length; i++) {
+        const key = events[i][0].getAttribute && events[i][0].getAttribute("_hk");
+        if (key) for (let j = 0; j < queue.length; j++) if (key.startsWith(queue[j][1])) return j;
+      }
+    return 0;
+  }
+  function drain() {
+    waiting = false;
+    const end = performance.now() + budget;
+    while (queue.length) {
+      const [run] = queue.splice(interacted(), 1)[0];
+      try {
+        run();
+      } catch (err) {
+        // One boundary's failure must not strand the rest of the queue.
+        (globalThis.reportError || console.error)(err);
+      }
+      if (performance.now() >= end) break;
+    }
+    if (queue.length) wait();
+  }
+  function wait() {
+    if (!waiting) ((waiting = true), request());
+  }
+  return (run, id) => {
+    queue.push([run, id]);
+    wait();
+  };
+}
+
+/**
  * Resumes a server-rendered tree on the client, attaching event listeners
  * and reactive bindings without reconstructing the DOM. Returns a `dispose`
  * function that tears down reactive scopes (DOM nodes are left in place).
@@ -2555,7 +2630,19 @@ let syncPassDepth = 0;
 export function hydrate(
   fn: () => JSX.Element,
   node: MountableElement,
-  options?: { renderId?: string; owner?: unknown; onError?: ClientErrorHook }
+  options?: {
+    renderId?: string;
+    owner?: unknown;
+    onError?: ClientErrorHook;
+    /**
+     * Opts into deferred hydration of `<Loading>` boundaries. The root pass
+     * hydrates everything outside them; each boundary's content is handed to
+     * this function as `resume`, to call later. Pass `yieldingHydration()`
+     * to spread the work over short main-thread tasks.
+     * @experimental
+     */
+    schedule?: HydrationSchedule;
+  }
 ): () => void;
 
 export function hydrate(code, element, options = {}) {
@@ -2657,6 +2744,8 @@ export function hydrate(code, element, options = {}) {
         gather: sharedConfig.gather
       });
   };
+  // Unconditional: a root without the option must not inherit another root's.
+  sharedConfig.scheduleResume = options.schedule;
   sharedConfig.hydrating = true;
   if ("_SOLID_DEV_") {
     sharedConfig.verifyHydration = () => {

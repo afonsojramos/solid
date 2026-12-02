@@ -7674,6 +7674,7 @@ export {
   notSup as className,
   notSup as assign,
   notSup as hydrate,
+  notSup as yieldingHydration,
   notSup as getNextElement,
   notSup as getNextMatch,
   notSup as getNextMarker,

@@ -155,6 +155,18 @@ type SharedConfig = {
    */
   boundaryScopes?: Map<string, { registry?: Map<string, object>; gather?: (key: string) => void }>;
   captureBoundaryScope?: (id: string) => void;
+  /**
+   * Opt-in resume scheduler, installed by the DOM runtime's hydrate() when
+   * the caller passes `options.schedule`. While it is set, a `<Loading>`
+   * boundary the root pass (or a resume window) would hydrate straight
+   * through defers instead, and every boundary resume is handed to it as
+   * `run` to call later, outside any reactive computation. `id` is the
+   * boundary's hydration id: every `_hk` key under the boundary starts with
+   * it. Absent means resumes run where they always have.
+   *
+   * @internal
+   */
+  scheduleResume?: (run: () => void, id: string) => void;
   cleanupFragment?: (id: string) => void;
   loadModuleAssets?: (mapping: Record<string, string>) => Promise<void> | undefined;
   registry?: Map<string, object>;
@@ -2511,9 +2523,14 @@ function initBoundaryResume(
     if (release()) checkHydrationComplete();
   });
   const set = createBoundaryTrigger();
+  // Read at registration: another hydrate() root can replace the live one
+  // before this boundary resumes, as with the registry pair above.
+  const schedule = sharedConfig.scheduleResume;
+  const resume = (shouldHydrate?: boolean | 0) =>
+    resumeBoundaryHydration(o, id, set, release, shouldHydrate);
   return [
     set,
-    shouldHydrate => resumeBoundaryHydration(o, id, set, release, shouldHydrate),
+    schedule ? shouldHydrate => schedule(() => resume(shouldHydrate), id) : resume,
     release
   ];
 }
@@ -2964,12 +2981,23 @@ function hydratedCreateLoadingBoundary<T, U>(
   if (!sharedConfig.hydrating || noHydrationId()) return coreLoadingBoundary(fn, fallback, options);
 
   let settledSerializationResumeQueued = false;
+  let yielded = false;
 
   return coreMemo(() => {
     const o = getOwner()!;
     const id = o.id!;
 
     const assetPromise = sharedConfig.hydrating ? boundaryAssets(id) : undefined;
+    // With a resume scheduler installed, content the server already rendered
+    // waits for its turn the way content behind a module preload does: the
+    // boundary claims nothing now and its resume claims the subtree later.
+    // Once per boundary, and only where this render claims (isClaiming).
+    const defer =
+      !yielded &&
+      !settledSerializationResumeQueued &&
+      sharedConfig.hydrating &&
+      !!sharedConfig.scheduleResume &&
+      isClaiming();
 
     // Check boundary serialization key (sync SSR path: ctx.serialize(id, ...))
     if (sharedConfig.hydrating && sharedConfig.has!(id)) {
@@ -2987,7 +3015,7 @@ function hydratedCreateLoadingBoundary<T, U>(
         p == null &&
         !settledSerializationResumeQueued
       ) {
-        if (assetPromise) {
+        if (assetPromise || defer) {
           settledSerializationResumeQueued = true;
           const [, resume] = initBoundaryResume(o, id);
           scheduleResumeAfterAssets(id, resume, assetPromise);
@@ -3059,7 +3087,7 @@ function hydratedCreateLoadingBoundary<T, U>(
       // surface as an unhandled rejection.
       if (s === 2 || unclaimed) (fr as Promise<never>).catch?.(noop);
 
-      if (unclaimed || (s === 1 && !assetPromise && !fragmentSuperseded(id))) {
+      if (unclaimed || (s === 1 && !assetPromise && !defer && !fragmentSuperseded(id))) {
         // Fragment already settled and swapped in ($df ran before hydration):
         // the content is in the DOM, so hydrate straight through. The fallback
         // only hydrates when it is actually showing — rendering it here would
@@ -3163,6 +3191,12 @@ function hydratedCreateLoadingBoundary<T, U>(
           resume(false);
         }
       );
+      return undefined;
+    }
+    if (defer) {
+      yielded = true;
+      const [, resume] = initBoundaryResume(o, id);
+      resume();
       return undefined;
     }
     return coreLoadingBoundary(fn, fallback, options);
