@@ -447,6 +447,79 @@ describe("hydrate({ schedule }) with <For>", () => {
     expect(warn).not.toHaveBeenCalled();
   });
 
+  test("clearing a waiting list ends hydration without the run", () => {
+    const [list, setList] = createSignal(items());
+    let ended = false;
+    mount(KEYED, keyed(list), { schedule });
+    onHydrationEnd(() => (ended = true));
+    setList([]);
+    flush();
+    expect(ended).toBe(true);
+    // A schedule may drop the work of a disposed root: nothing waits on it.
+    dispose!();
+    dispose = undefined;
+    expect(pending[0][0]()).toBe(false);
+    expect(order).toEqual(range(0, INLINE));
+  });
+
+  test("removing every waiting row ends hydration, and later rows render on the client", () => {
+    const first = items();
+    const [list, setList] = createSignal(first);
+    let ended = false;
+    mount(KEYED, keyed(list), { schedule });
+    const server = lis();
+    onHydrationEnd(() => (ended = true));
+    setList(first.slice(0, INLINE));
+    flush();
+    expect(ended).toBe(true);
+    expect(lis()).toEqual(server.slice(0, INLINE));
+
+    setList([...first.slice(0, INLINE), { id: 99, label: "new" }]);
+    flush();
+    expect(pending[0][0]()).toBe(false);
+    expect(lis().map(li => li.textContent)).toEqual([...range(0, INLINE).map(i => "r" + i), "new"]);
+    press(lis()[INLINE]);
+    expect(clicks).toEqual([99]);
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  test("removing a row that waits for async data ends hydration", () => {
+    let data!: () => string;
+    const disposeData = createRoot(d => {
+      data = coreMemo(() => new Promise<string>(() => {}));
+      return d;
+    });
+    const first = items();
+    const [list, setList] = createSignal(first);
+    let ended = false;
+    mount(
+      KEYED,
+      () => (
+        <ul>
+          <For each={list()}>
+            {item => {
+              if (item.id === 20) data();
+              return (
+                <li>
+                  <button>{item.label}</button>
+                </li>
+              );
+            }}
+          </For>
+        </ul>
+      ),
+      { schedule }
+    );
+    onHydrationEnd(() => (ended = true));
+    expect(pending[0][0]()).toBe(false);
+    expect(ended).toBe(false);
+    setList(first.filter(item => item.id !== 20));
+    flush();
+    expect(ended).toBe(true);
+    expect(lis().length).toBe(N - 1);
+    disposeData();
+  });
+
   test("disposing before the run leaves nothing pending", () => {
     const [list] = createSignal(items());
     let ended = false;

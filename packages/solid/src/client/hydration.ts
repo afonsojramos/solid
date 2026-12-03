@@ -3008,6 +3008,16 @@ export function deferRows<L extends () => any, T extends (...args: any[]) => any
     checkHydrationComplete();
   };
   const create = (row: DeferredRow) => runWithOwner(row.o, () => map(row.item, row.index));
+  // Registered on the row's owner, called under it. A row leaves the queue
+  // when its owner goes: removed, cleared with the list, or disposed with
+  // the root. Clearing disposes the rows and keeps the list's owner.
+  const watch = (id: string, row: DeferredRow) =>
+    onCleanup(() => {
+      if (!isDisposed(row.o) || rows.get(id) !== row) return;
+      rows.delete(id);
+      if (row.w) waiting--;
+      if (!rows.size) release();
+    });
   const run = (expired?: () => boolean, key?: string): boolean => {
     if (released) return false;
     _hydratingValue = false;
@@ -3019,10 +3029,6 @@ export function deferRows<L extends () => any, T extends (...args: any[]) => any
         () => {
           let dynamic = false;
           const hydrateRow = (id: string, row: DeferredRow) => {
-            if (isDisposed(row.o)) {
-              if (row.w) waiting--;
-              return void rows.delete(id);
-            }
             if (row.w) return;
             let value;
             try {
@@ -3035,6 +3041,7 @@ export function deferRows<L extends () => any, T extends (...args: any[]) => any
               // What the callback created before the read goes, as an
               // aborted pass's rows do; the row's ids start over.
               (row.o as any).dispose(false);
+              runWithOwner(row.o, () => watch(id, row));
               row.w = true;
               waiting++;
               return;
@@ -3091,14 +3098,13 @@ export function deferRows<L extends () => any, T extends (...args: any[]) => any
       setSnapshotCapture(false);
       [track, changed] = coreSignal(undefined, { equals: false }) as any;
       setSnapshotCapture(true);
-      // The list's own owner: a row's cleanup would run when that row leaves.
-      runWithOwner(list, () => onCleanup(() => isDisposed(list!) && release()));
       queued = true;
       schedule(run, list.id!);
     }
     const entry: DeferredRow = { o, item, index };
     entry.value = sharedConfig.holdRange!(id);
     rows.set(id, entry);
+    watch(id, entry);
     return () => (track!(), entry.value);
   };
   return [
