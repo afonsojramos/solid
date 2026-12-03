@@ -142,8 +142,18 @@ export const NoHydrateContext: Context<boolean> = {
 type BoundaryScope = {
   registry?: Map<string, object>;
   gather?: (key: string) => void;
-  schedule?: (run: () => void, id: string) => void;
+  schedule?: ResumeSchedule;
 };
+
+/**
+ * `run` resumes one unit of deferred hydration. A list's `run` hydrates rows
+ * until `expired()` answers true (every remaining row without it), the row
+ * holding `key` first, and returns true while rows remain.
+ */
+type ResumeSchedule = (
+  run: (expired?: () => boolean, key?: string) => boolean | void,
+  id: string
+) => void;
 
 type SharedConfig = {
   hydrating: boolean;
@@ -175,7 +185,7 @@ type SharedConfig = {
    *
    * @internal
    */
-  scheduleResume?: (run: () => void, id: string) => void;
+  scheduleResume?: ResumeSchedule;
   /**
    * Installed with the first `scheduleResume`. Returns what a boundary of a
    * scheduled root renders while its server nodes wait to be claimed: a
@@ -2946,6 +2956,118 @@ function waitAndResume(
 // import() retries through normal channels — never hang hydration silently.
 function reportAssetFailure(err: any) {
   console.error("Hydration module preload failed; rendering boundary content on the client:", err);
+}
+
+// Rows a list of a scheduled root hydrates in the pass that creates it. A
+// list no longer than this hydrates as it does without a schedule.
+const INLINE_ROWS = 16;
+
+type DeferredRow = { o: Owner; item: unknown; index: unknown; value?: unknown };
+
+/**
+ * `<For>`'s row callback for a scheduled root: each row past the first
+ * `INLINE_ROWS` keeps its owner, and with it its hydration id and context,
+ * but creates its content when the schedule runs it. Until then the row's
+ * value is its server nodes (`sharedConfig.holdRange`), so a list change
+ * removes or moves them with the row. Returns `map` itself when the root has
+ * no schedule.
+ *
+ * @internal
+ */
+export function deferRows<T extends (...args: any[]) => any>(map: T): T {
+  const schedule = sharedConfig.scheduleResume;
+  if (!schedule || !sharedConfig.hydrating || noHydrationId() || !isClaiming()) return map;
+  const rows = new Map<string, DeferredRow>();
+  const scope: BoundaryScope = {
+    registry: sharedConfig.registry,
+    gather: sharedConfig.gather,
+    schedule
+  };
+  let count = 0;
+  let list: Owner | undefined;
+  let released = false;
+  // Written after a chunk whose rows returned accessors: the enclosing
+  // insert must run again to subscribe to them. A row that returned its
+  // claimed element changes nothing the insert tracks.
+  let changed: (() => void) | undefined;
+  let track: (() => void) | undefined;
+  const release = () => {
+    if (released) return;
+    released = true;
+    rows.clear();
+    _pendingBoundaries--;
+    sharedConfig.boundaryScopes?.delete(list!.id!);
+    checkHydrationComplete();
+  };
+  const create = (row: DeferredRow) => runWithOwner(row.o, () => map(row.item, row.index));
+  const run = (expired?: () => boolean, key?: string): boolean => {
+    if (released) return false;
+    _hydratingValue = false;
+    let done = false;
+    try {
+      hydrateWindow(
+        undefined,
+        () => {
+          let dynamic = false;
+          const hydrateRow = (id: string, row: DeferredRow) => {
+            rows.delete(id);
+            if (isDisposed(row.o)) return;
+            const value = (row.value = create(row));
+            dynamic ||= typeof value === "function" || Array.isArray(value);
+          };
+          // Row ids are prefix-free, so one row at most holds `key`.
+          if (key)
+            for (const [id, row] of rows)
+              if (key.startsWith(id)) {
+                hydrateRow(id, row);
+                break;
+              }
+          for (const [id, row] of rows) {
+            hydrateRow(id, row);
+            if (expired && expired()) break;
+          }
+          if (dynamic) changed!();
+          flush();
+        },
+        scope,
+        list
+      );
+      flush();
+      done = true;
+    } finally {
+      if (!rows.size) release();
+      // A row that threw leaves this run; the rows after it still hydrate.
+      else if (!done) schedule(run, list!.id!);
+    }
+    return rows.size > 0;
+  };
+  const row = (item: unknown, index: unknown) => {
+    if (released || !sharedConfig.hydrating || !isClaiming() || count++ < INLINE_ROWS)
+      return map(item, index);
+    const o = getOwner()!;
+    const id = o.id!;
+    if (!list) {
+      list = o._parent!;
+      _pendingBoundaries++;
+      sharedConfig.captureBoundaryScope?.(list.id!);
+      setSnapshotCapture(false);
+      [track, changed] = coreSignal(undefined, { equals: false }) as any;
+      setSnapshotCapture(true);
+      // The list's own owner: a row's cleanup would run when that row leaves.
+      runWithOwner(list, () => onCleanup(() => isDisposed(list!) && release()));
+      schedule(run, list.id!);
+    }
+    const entry: DeferredRow = { o, item, index };
+    entry.value = sharedConfig.holdRange!(id);
+    rows.set(id, entry);
+    return () => (track!(), entry.value);
+  };
+  // `mapArray` reads the callback's arity to decide on index accessors.
+  return (
+    map.length > 1
+      ? (item: unknown, index: unknown) => row(item, index)
+      : (item: unknown) => row(item, undefined)
+  ) as T;
 }
 
 // What a boundary renders while its content sits unclaimed in the DOM. With

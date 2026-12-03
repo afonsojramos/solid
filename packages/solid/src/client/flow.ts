@@ -7,7 +7,12 @@ import {
   createRevealOrder,
   verdict
 } from "@solidjs/signals";
-import { createErrorBoundary, createLoadingBoundary } from "./hydration.js";
+import {
+  createErrorBoundary,
+  createLoadingBoundary,
+  deferRows,
+  sharedConfig
+} from "./hydration.js";
 import type { Accessor, RevealOrder } from "@solidjs/signals";
 export type { RevealOrder };
 import type { Element as SolidElement } from "../types.js";
@@ -91,7 +96,8 @@ export function For<T extends readonly any[], U extends SolidElement>(props: {
   if (IS_OBSERVE) options.name = "<For>";
   return mapArray(
     () => props.each,
-    props.children as any,
+    // Rows of a scheduled hydration root hydrate in later tasks.
+    (sharedConfig.scheduleResume ? deferRows(props.children) : props.children) as any,
     options as any
   ) as unknown as SolidElement;
 }

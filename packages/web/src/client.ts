@@ -2536,21 +2536,31 @@ function loadModuleAssets(mapping) {
 let syncPassDepth = 0;
 
 /**
- * Receives each deferred `<Loading>` boundary's `resume` during hydration and
- * decides when to call it. `id` is the boundary's hydration id; the `_hk`
- * attribute of every element inside the boundary starts with it.
+ * Receives each unit of deferred hydration and decides when to run it. A unit
+ * is a `<Loading>` boundary's content, or the rows of a `<For>` past its
+ * first 16. `id` is the unit's hydration id; the `_hk` attribute of every
+ * element inside it starts with it.
+ *
+ * `resume()` hydrates the whole unit. A list also takes `expired`, asked
+ * after each row, and stops when it answers true; it then returns true and
+ * expects another call. `key` is the `_hk` of an element the user has
+ * interacted with: the row that holds it hydrates first.
  * @experimental
  */
-export type HydrationSchedule = (resume: () => void, id: string) => void;
+export type HydrationSchedule = (
+  resume: (expired?: () => boolean, key?: string) => boolean | void,
+  id: string
+) => void;
 
 /**
- * A `schedule` for `hydrate()` that resumes `<Loading>` boundaries in
- * document order, in main-thread tasks of about `budget` milliseconds
- * (default 5), yielding between tasks so the browser can handle input and
- * paint. A boundary the user has clicked or typed in resumes first.
+ * A `schedule` for `hydrate()` that resumes `<Loading>` boundaries and the
+ * later rows of each `<For>` in document order, in main-thread tasks of
+ * about `budget` milliseconds (default 5), yielding between tasks so the
+ * browser can handle input and paint. A boundary or row the user has clicked
+ * or typed in resumes first.
  *
- * A boundary's content is one unit of work: a boundary that takes longer
- * than the budget is not interrupted.
+ * A boundary's content, or one row, is one unit of work: one that takes
+ * longer than the budget is not interrupted.
  *
  * @example
  * ```ts
@@ -2577,27 +2587,34 @@ export function yieldingHydration(options = {}) {
   // The bootstrap script queues early events as [element, event] under the
   // nearest `_hk` element. Hydration ids are prefix-free paths, so a queued
   // boundary contains that element exactly when its id starts the key.
+  let key;
   function interacted() {
     const events = globalThis._$HY && globalThis._$HY.events;
     if (events)
       for (let i = 0; i < events.length; i++) {
-        const key = events[i][0].getAttribute && events[i][0].getAttribute("_hk");
+        key = events[i][0].getAttribute && events[i][0].getAttribute("_hk");
         if (key) for (let j = 0; j < queue.length; j++) if (key.startsWith(queue[j][1])) return j;
       }
+    key = undefined;
     return 0;
   }
+  let end = 0;
+  const expired = () => performance.now() >= end;
   function drain() {
     waiting = false;
-    const end = performance.now() + budget;
+    end = performance.now() + budget;
     while (queue.length) {
-      const [run] = queue.splice(interacted(), 1)[0];
+      const at = interacted();
+      let more;
       try {
-        run();
+        more = queue[at][0](expired, key);
       } catch (err) {
         // One boundary's failure must not strand the rest of the queue.
         (globalThis.reportError || console.error)(err);
       }
-      if (performance.now() >= end) break;
+      // A unit that registers another during its run appends it.
+      if (more !== true) queue.splice(at, 1);
+      if (expired()) break;
     }
     if (queue.length) wait();
   }
@@ -2635,10 +2652,11 @@ export function hydrate(
     owner?: unknown;
     onError?: ClientErrorHook;
     /**
-     * Opts into deferred hydration of `<Loading>` boundaries. The root pass
-     * hydrates everything outside them; each boundary's content is handed to
-     * this function as `resume`, to call later. Pass `yieldingHydration()`
-     * to spread the work over short main-thread tasks.
+     * Opts into deferred hydration of `<Loading>` boundaries and of each
+     * `<For>`'s rows past its first 16. The root pass hydrates everything
+     * else; each boundary's content and each list's remaining rows are
+     * handed to this function as `resume`, to call later. Pass
+     * `yieldingHydration()` to spread the work over short main-thread tasks.
      * @experimental
      */
     schedule?: HydrationSchedule;
@@ -3552,16 +3570,44 @@ function resolveHeld(value, current) {
   if (value == null || !sharedConfig.boundaryScopes.size) return value;
   if (!Array.isArray(value))
     return value._$hb === undefined ? value : heldRange(value._$hb, current);
-  for (let i = 0; i < value.length; i++) {
-    const item = value[i];
-    const id = item == null ? undefined : item._$hb;
+  let i = 0;
+  const len = value.length;
+  while (i < len && (value[i] == null || value[i]._$hb === undefined)) i++;
+  if (i === len) return value;
+  // One pass over the region for every placeholder: a deferred list holds
+  // one per row.
+  if (!Array.isArray(current)) current = current && current.nodeType ? [current] : [];
+  const spans = new Map();
+  const sizes = [];
+  for (let j = i; j < len; j++) {
+    const id = value[j] == null ? undefined : value[j]._$hb;
     if (id !== undefined) {
-      const range = heldRange(id, current);
-      value.splice(i, 1, ...range);
-      i += range.length - 1;
+      spans.set(id, null);
+      sizes.includes(id.length) || sizes.push(id.length);
     }
   }
-  return value;
+  for (let j = 0; j < current.length; j++) {
+    const node = current[j];
+    const key = node && node.nodeType === 1 && node.getAttribute("_hk");
+    if (key)
+      for (let k = 0; k < sizes.length; k++) {
+        const id = key.slice(0, sizes[k]);
+        const span = spans.get(id);
+        if (span === null) spans.set(id, [j, j]);
+        else if (span !== undefined) span[1] = j;
+      }
+  }
+  const out = value.slice(0, i);
+  for (; i < len; i++) {
+    const item = value[i];
+    const id = item == null ? undefined : item._$hb;
+    if (id === undefined) out.push(item);
+    else {
+      const span = spans.get(id);
+      if (span) for (let j = span[0]; j <= span[1]; j++) out.push(current[j]);
+    }
+  }
+  return out;
 }
 
 // Pending `<select value>` (#3928). `_$v` holds a scalar or a multi-select
