@@ -2543,8 +2543,11 @@ let syncPassDepth = 0;
  *
  * `resume()` hydrates the whole unit. A list also takes `expired`, asked
  * after each row, and stops when it answers true; it then returns true and
- * expects another call. `key` is the `_hk` of an element the user has
- * interacted with: the row that holds it hydrates first.
+ * expects another call. A row that reads pending async data waits for it,
+ * and the list is handed to the schedule again when the data arrives, so a
+ * schedule can receive the same `id` more than once. `key` is the `_hk` of
+ * an element the user has interacted with: the row that holds it hydrates
+ * first.
  * @experimental
  */
 export type HydrationSchedule = (

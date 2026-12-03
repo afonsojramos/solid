@@ -2962,21 +2962,26 @@ function reportAssetFailure(err: any) {
 // list no longer than this hydrates as it does without a schedule.
 const INLINE_ROWS = 16;
 
-type DeferredRow = { o: Owner; item: unknown; index: unknown; value?: unknown };
+// `w`: true while the row waits for async data its callback read, false once
+// that data has arrived and the row is due again.
+type DeferredRow = { o: Owner; item: unknown; index: unknown; value?: unknown; w?: boolean };
 
 /**
- * `<For>`'s row callback for a scheduled root: each row past the first
- * `INLINE_ROWS` keeps its owner, and with it its hydration id and context,
- * but creates its content when the schedule runs it. Until then the row's
- * value is its server nodes (`sharedConfig.holdRange`), so a list change
- * removes or moves them with the row. Returns `map` itself when the root has
- * no schedule.
+ * `<For>`'s list accessor and row callback for a scheduled root: each row
+ * past the first `INLINE_ROWS` keeps its owner, and with it its hydration id
+ * and context, but creates its content when the schedule runs it. Until then
+ * the row's value is its server nodes (`sharedConfig.holdRange`), so a list
+ * change removes or moves them with the row. Returns `each` and `map`
+ * themselves when the root has no schedule.
  *
  * @internal
  */
-export function deferRows<T extends (...args: any[]) => any>(map: T): T {
+export function deferRows<L extends () => any, T extends (...args: any[]) => any>(
+  each: L,
+  map: T
+): [L, T] {
   const schedule = sharedConfig.scheduleResume;
-  if (!schedule || !sharedConfig.hydrating || noHydrationId() || !isClaiming()) return map;
+  if (!schedule || !sharedConfig.hydrating || noHydrationId() || !isClaiming()) return [each, map];
   const rows = new Map<string, DeferredRow>();
   const scope: BoundaryScope = {
     registry: sharedConfig.registry,
@@ -2984,8 +2989,11 @@ export function deferRows<T extends (...args: any[]) => any>(map: T): T {
     schedule
   };
   let count = 0;
+  let waiting = 0;
   let list: Owner | undefined;
   let released = false;
+  // Whether the schedule holds `run`: it does until `run` answers false.
+  let queued = false;
   // Written after a chunk whose rows returned accessors: the enclosing
   // insert must run again to subscribe to them. A row that returned its
   // claimed element changes nothing the insert tracks.
@@ -3004,16 +3012,38 @@ export function deferRows<T extends (...args: any[]) => any>(map: T): T {
     if (released) return false;
     _hydratingValue = false;
     let done = false;
+    let again = false;
     try {
       hydrateWindow(
         undefined,
         () => {
           let dynamic = false;
           const hydrateRow = (id: string, row: DeferredRow) => {
+            if (isDisposed(row.o)) {
+              if (row.w) waiting--;
+              return void rows.delete(id);
+            }
+            if (row.w) return;
+            let value;
+            try {
+              value = create(row);
+            } catch (err) {
+              if (!(err instanceof NotReadyError)) {
+                rows.delete(id);
+                throw err;
+              }
+              // What the callback created before the read goes, as an
+              // aborted pass's rows do; the row's ids start over.
+              (row.o as any).dispose(false);
+              row.w = true;
+              waiting++;
+              return;
+            }
             rows.delete(id);
-            if (isDisposed(row.o)) return;
-            const value = (row.value = create(row));
-            dynamic ||= typeof value === "function" || Array.isArray(value);
+            row.value = value;
+            // A row that ran twice may hold nodes its first run claimed and
+            // lost: the insert places whatever it returned.
+            dynamic ||= row.w === false || typeof value === "function" || Array.isArray(value);
           };
           // Row ids are prefix-free, so one row at most holds `key`.
           if (key)
@@ -3023,6 +3053,9 @@ export function deferRows<T extends (...args: any[]) => any>(map: T): T {
                 break;
               }
           for (const [id, row] of rows) {
+            // Not a unit of work: asking `expired` here would end a run
+            // that has rows to hydrate behind a waiting one.
+            if (row.w) continue;
             hydrateRow(id, row);
             if (expired && expired()) break;
           }
@@ -3036,10 +3069,15 @@ export function deferRows<T extends (...args: any[]) => any>(map: T): T {
       done = true;
     } finally {
       if (!rows.size) release();
-      // A row that threw leaves this run; the rows after it still hydrate.
-      else if (!done) schedule(run, list!.id!);
+      else {
+        // A row that threw leaves this run; the rows after it still hydrate.
+        // Only a caller that passed `expired` is known to call again.
+        queued = rows.size > waiting;
+        again = queued && done && !!expired;
+        if (queued && !again) schedule(run, list!.id!);
+      }
     }
-    return rows.size > 0;
+    return again;
   };
   const row = (item: unknown, index: unknown) => {
     if (released || !sharedConfig.hydrating || !isClaiming() || count++ < INLINE_ROWS)
@@ -3055,6 +3093,7 @@ export function deferRows<T extends (...args: any[]) => any>(map: T): T {
       setSnapshotCapture(true);
       // The list's own owner: a row's cleanup would run when that row leaves.
       runWithOwner(list, () => onCleanup(() => isDisposed(list!) && release()));
+      queued = true;
       schedule(run, list.id!);
     }
     const entry: DeferredRow = { o, item, index };
@@ -3062,12 +3101,25 @@ export function deferRows<T extends (...args: any[]) => any>(map: T): T {
     rows.set(id, entry);
     return () => (track!(), entry.value);
   };
-  // `mapArray` reads the callback's arity to decide on index accessors.
-  return (
-    map.length > 1
+  return [
+    // A row's pending read subscribes the list's own pass (`mapArray`), which
+    // runs again when the data arrives: the waiting rows are due then.
+    (() => {
+      if (waiting && !released) {
+        waiting = 0;
+        for (const row of rows.values()) row.w &&= false;
+        if (!queued) {
+          queued = true;
+          schedule(run, list!.id!);
+        }
+      }
+      return each();
+    }) as L,
+    // `mapArray` reads the callback's arity to decide on index accessors.
+    (map.length > 1
       ? (item: unknown, index: unknown) => row(item, index)
-      : (item: unknown) => row(item, undefined)
-  ) as T;
+      : (item: unknown) => row(item, undefined)) as T
+  ];
 }
 
 // What a boundary renders while its content sits unclaimed in the DOM. With

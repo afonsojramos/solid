@@ -8,8 +8,10 @@
  * is renderToString's output for each tree.
  */
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
-import { createSignal, flush, For, onHydrationEnd, Show } from "solid-js";
+import { createRoot, createSignal, flush, For, onHydrationEnd, Show } from "solid-js";
 import { createStore } from "solid-js";
+// A memo the hydration facade does not look up in the server's values.
+import { createMemo as coreMemo } from "@solidjs/signals";
 import { hydrate, yieldingHydration } from "@solidjs/web";
 import { bootstrapHydrationGlobal } from "../harness/hydration-bootstrap.js";
 
@@ -455,5 +457,149 @@ describe("hydrate({ schedule }) with <For>", () => {
     expect(ended).toBe(true);
     expect(pending[0][0]()).toBe(false);
     expect(order).toEqual(range(0, INLINE));
+  });
+
+  test("a row that reads pending async data hydrates when the data arrives", async () => {
+    let resolve!: (value: string) => void;
+    const promise = new Promise<string>(r => (resolve = r));
+    let data!: () => string;
+    const disposeData = createRoot(d => {
+      data = coreMemo(() => promise);
+      return d;
+    });
+    const [list] = createSignal(items());
+    mount(
+      KEYED,
+      () => (
+        <ul>
+          <For each={list()}>
+            {item => {
+              if (item.id === 20) data();
+              order.push(item.id);
+              return (
+                <li>
+                  <button onClick={() => clicks.push(item.id)}>{item.label}</button>
+                </li>
+              );
+            }}
+          </For>
+        </ul>
+      ),
+      { schedule }
+    );
+    const server = lis();
+    let ended = false;
+    onHydrationEnd(() => (ended = true));
+    // Nothing is left that can hydrate now, so the schedule is not asked again.
+    expect(pending[0][0](() => false)).toBe(false);
+    expect(order).toEqual(range(0, N).filter(i => i !== 20));
+    expect(ended).toBe(false);
+    expect(pending.length).toBe(1);
+
+    resolve("ready");
+    await sleep(0);
+    flush();
+    expect(pending.length).toBe(2);
+    expect(pending[1][0]()).toBe(false);
+    expect(order[N - 1]).toBe(20);
+    expect(lis()).toEqual(server);
+    press(lis()[20]);
+    expect(clicks).toEqual([20]);
+    expect(ended).toBe(true);
+    expect(warn).not.toHaveBeenCalled();
+    disposeData();
+  });
+
+  test("yieldingHydration ends hydration after a row that waited for async data", async () => {
+    let resolve!: (value: string) => void;
+    const promise = new Promise<string>(r => (resolve = r));
+    let data!: () => string;
+    const disposeData = createRoot(d => {
+      data = coreMemo(() => promise);
+      return d;
+    });
+    const [list] = createSignal(items());
+    container.innerHTML = KEYED;
+    dispose = hydrate(
+      () => (
+        <ul>
+          <For each={list()}>
+            {item => {
+              if (item.id === 20) data();
+              order.push(item.id);
+              return (
+                <li>
+                  <button onClick={() => clicks.push(item.id)}>{item.label}</button>
+                </li>
+              );
+            }}
+          </For>
+        </ul>
+      ),
+      container,
+      { schedule: yieldingHydration({ budget: 0 }) }
+    );
+    let ended = false;
+    onHydrationEnd(() => (ended = true));
+    await sleep(30);
+    // The schedule is idle while the row waits: it is not asked again.
+    expect(order).toEqual(range(0, N).filter(i => i !== 20));
+    expect(ended).toBe(false);
+    resolve("ready");
+    await sleep(30);
+    expect(order[N - 1]).toBe(20);
+    expect(ended).toBe(true);
+    press(lis()[20]);
+    expect(clicks).toEqual([20]);
+    expect(warn).not.toHaveBeenCalled();
+    disposeData();
+  });
+
+  test("a row that claimed its element before a pending read is rendered again", async () => {
+    let resolve!: (value: string) => void;
+    const promise = new Promise<string>(r => (resolve = r));
+    let data!: () => string;
+    const disposeData = createRoot(d => {
+      data = coreMemo(() => promise);
+      return d;
+    });
+    const [list] = createSignal(items());
+    mount(
+      KEYED,
+      () => (
+        <ul>
+          <For each={list()}>
+            {item => {
+              const li = (
+                <li>
+                  <button onClick={() => clicks.push(item.id)}>{item.label}</button>
+                </li>
+              );
+              if (item.id === 20) data();
+              return li;
+            }}
+          </For>
+        </ul>
+      ),
+      { schedule }
+    );
+    const server = lis();
+    let ended = false;
+    onHydrationEnd(() => (ended = true));
+    expect(pending[0][0]()).toBe(false);
+    expect(ended).toBe(false);
+
+    resolve("ready");
+    await sleep(0);
+    flush();
+    expect(pending[1][0]()).toBe(false);
+    // The first run took the server's node out of the registry, so the
+    // second builds a new one, which replaces it in place.
+    expect(lis().map(li => li.textContent)).toEqual(range(0, N).map(i => "r" + i));
+    expect(lis().filter((li, i) => li !== server[i])).toEqual([lis()[20]]);
+    press(lis()[20]);
+    expect(clicks).toEqual([20]);
+    expect(ended).toBe(true);
+    disposeData();
   });
 });

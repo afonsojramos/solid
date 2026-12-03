@@ -94,12 +94,11 @@ export function For<T extends readonly any[], U extends SolidElement>(props: {
       ? { keyed: props.keyed, fallback: () => props.fallback }
       : { keyed: props.keyed };
   if (IS_OBSERVE) options.name = "<For>";
-  return mapArray(
-    () => props.each,
-    // Rows of a scheduled hydration root hydrate in later tasks.
-    (sharedConfig.scheduleResume ? deferRows(props.children) : props.children) as any,
-    options as any
-  ) as unknown as SolidElement;
+  let each = () => props.each;
+  let rows = props.children;
+  // Rows of a scheduled hydration root hydrate in later tasks.
+  if (sharedConfig.scheduleResume) [each, rows] = deferRows(each, rows);
+  return mapArray(each, rows as any, options as any) as unknown as SolidElement;
 }
 
 /**
