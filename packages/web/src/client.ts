@@ -2701,7 +2701,11 @@ export function hydrate(code, element, options = {}) {
   // The rest of an enclosing root still claims its own server nodes, so a
   // nested call hands its registry and gather back (nested-hydrate-scope.spec.tsx).
   const enclosing = syncPassDepth
-    ? { registry: sharedConfig.registry, gather: sharedConfig.gather }
+    ? {
+        registry: sharedConfig.registry,
+        gather: sharedConfig.gather,
+        schedule: sharedConfig.scheduleResume
+      }
     : undefined;
   if (!globalThis._$HY.modules) globalThis._$HY.modules = {};
   if (!globalThis._$HY.loading) globalThis._$HY.loading = {};
@@ -2845,6 +2849,7 @@ export function hydrate(code, element, options = {}) {
       if (enclosing) {
         sharedConfig.registry = enclosing.registry;
         sharedConfig.gather = enclosing.gather;
+        sharedConfig.scheduleResume = enclosing.schedule;
       }
       return () => disposer && disposer();
     }
@@ -2858,6 +2863,7 @@ export function hydrate(code, element, options = {}) {
     if (enclosing) {
       sharedConfig.registry = enclosing.registry;
       sharedConfig.gather = enclosing.gather;
+      sharedConfig.scheduleResume = enclosing.schedule;
     } else sharedConfig.hydrating = false;
   }
 } /** Hydration-walk primitive; not for hand-written code. @internal */

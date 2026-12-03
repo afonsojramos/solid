@@ -37,6 +37,33 @@ describe("hydrate() nested inside another root's pass", () => {
     delete (globalThis as any)._$HY;
   });
 
+  test("the outer root keeps its schedule after a nested hydrate()", () => {
+    const a = host(ONE("a", "A"));
+    const b = host("");
+    const serverSpan = a.querySelector("span");
+    const seen: Element[] = [];
+    const queue: (() => void)[] = [];
+    disposers.push(
+      hydrate(
+        () => {
+          disposers.push(hydrate(() => null, b, { renderId: "b" }));
+          return (
+            <Loading fallback="pending">
+              <span ref={el => seen.push(el)}>A</span>
+            </Loading>
+          );
+        },
+        a,
+        { renderId: "a", schedule: run => queue.push(run) }
+      )
+    );
+    expect(queue.length).toBe(1);
+    expect(seen).toEqual([]);
+    queue.shift()!();
+    flush();
+    expect(seen).toEqual([serverSpan]);
+  });
+
   test("the outer root still claims its server nodes after a nested hydrate()", () => {
     const a = host(ONE("a", "A"));
     const b = host("");
