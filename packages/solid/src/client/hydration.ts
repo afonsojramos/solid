@@ -194,6 +194,14 @@ type SharedConfig = {
    * @internal
    */
   holdRange?: (id: string) => unknown;
+  /**
+   * Installed with `holdRange`. For the list whose owner has `id`, returns
+   * whether a row's server nodes can be held: `holdRange` names them by
+   * their elements, so a row with text at either end cannot wait.
+   *
+   * @internal
+   */
+  holdRows?: (id: string) => (rowId: string) => boolean;
   cleanupFragment?: (id: string) => void;
   loadModuleAssets?: (mapping: Record<string, string>) => Promise<void> | undefined;
   registry?: Map<string, object>;
@@ -2971,8 +2979,9 @@ type DeferredRow = { o: Owner; item: unknown; index: unknown; value?: unknown; w
  * past the first `INLINE_ROWS` keeps its owner, and with it its hydration id
  * and context, but creates its content when the schedule runs it. Until then
  * the row's value is its server nodes (`sharedConfig.holdRange`), so a list
- * change removes or moves them with the row. Returns `each` and `map`
- * themselves when the root has no schedule.
+ * change removes or moves them with the row. A row whose server nodes cannot
+ * be held (`sharedConfig.holdRows`) hydrates in the pass that creates it.
+ * Returns `each` and `map` themselves when the root has no schedule.
  *
  * @internal
  */
@@ -2991,6 +3000,7 @@ export function deferRows<L extends () => any, T extends (...args: any[]) => any
   let count = 0;
   let waiting = 0;
   let list: Owner | undefined;
+  let held: ((rowId: string) => boolean) | undefined;
   let released = false;
   // Whether the schedule holds `run`: it does until `run` answers false.
   let queued = false;
@@ -3091,6 +3101,8 @@ export function deferRows<L extends () => any, T extends (...args: any[]) => any
       return map(item, index);
     const o = getOwner()!;
     const id = o.id!;
+    // A row the insert could not hold hydrates in this pass.
+    if (!(held ||= sharedConfig.holdRows!(o._parent!.id!))(id)) return map(item, index);
     if (!list) {
       list = o._parent!;
       _pendingBoundaries++;

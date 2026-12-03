@@ -520,6 +520,93 @@ describe("hydrate({ schedule }) with <For>", () => {
     disposeData();
   });
 
+  // Rows the insert cannot hold by their elements: text only, text rows
+  // between element rows, text around an element, and text rows after
+  // element rows.
+  const el = (i: number, k: number) => `<b _hk=1${fid(i)}${k}>r${i}</b>`;
+  const SHAPES: Record<
+    string,
+    { html: string; row: (item: Item) => any; text: (item: Item) => string; units: number }
+  > = {
+    "text only": {
+      html: range(0, N)
+        .map(i => `r${i}|`)
+        .join("<!--!$-->"),
+      row: item => item.label + "|",
+      text: item => item.label + "|",
+      units: 0
+    },
+    "text between elements": {
+      html: range(0, N)
+        .map(i => (i % 2 ? `r${i}|` : el(i, 0)))
+        .join(""),
+      row: item => (item.id % 2 ? item.label + "|" : <b>{item.label}</b>),
+      text: item => (item.id % 2 ? item.label + "|" : item.label),
+      units: 0
+    },
+    "text around an element": {
+      html: range(0, N)
+        .map(i => `t<!--!$-->${i}${el(i, 1)};`)
+        .join("<!--!$-->"),
+      row: item => (
+        <>
+          t{item.id}
+          <b>{item.label}</b>;
+        </>
+      ),
+      text: item => "t" + item.id + item.label + ";",
+      units: 0
+    },
+    "text after elements": {
+      html:
+        range(0, 30)
+          .map(i => el(i, 0))
+          .join("") +
+        range(30, N)
+          .map(i => `r${i}|`)
+          .join("<!--!$-->"),
+      row: item => (item.id < 30 ? <b>{item.label}</b> : item.label + "|"),
+      text: item => (item.id < 30 ? item.label : item.label + "|"),
+      units: 1
+    }
+  };
+  const WRITES: Record<string, (list: Item[]) => Item[]> = {
+    "no write": list => list,
+    "remove the first": list => list.slice(1),
+    reverse: list => list.slice().reverse(),
+    "remove a late row": list => list.filter(item => item.id !== 25)
+  };
+  for (const [shape, { html, row, text, units }] of Object.entries(SHAPES))
+    for (const [name, write] of Object.entries(WRITES))
+      for (const scheduled of [false, true])
+        test(`${shape}, ${name}, ${scheduled ? "scheduled" : "no option"}: every row's text shows`, () => {
+          const first = items();
+          const [list, setList] = createSignal(first);
+          const shown = (rows: Item[]) => rows.map(text).join("");
+          mount(
+            `<div _hk=0>${html}</div>`,
+            () => (
+              <div>
+                <For each={list()}>{row}</For>
+              </div>
+            ),
+            scheduled ? { schedule } : undefined
+          );
+          expect(pending.length).toBe(scheduled ? units : 0);
+          expect(container.textContent).toBe(shown(first));
+          const next = write(first);
+          setList(next);
+          flush();
+          expect(container.textContent).toBe(shown(next));
+          for (let i = 0; i < pending.length; i++) pending[i][0]();
+          flush();
+          expect(container.textContent).toBe(shown(next));
+          setList(first);
+          flush();
+          expect(container.textContent).toBe(shown(first));
+          expect(warn).not.toHaveBeenCalled();
+        });
+
   test("disposing before the run leaves nothing pending", () => {
     const [list] = createSignal(items());
     let ended = false;

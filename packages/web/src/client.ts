@@ -2538,8 +2538,9 @@ let syncPassDepth = 0;
 /**
  * Receives each unit of deferred hydration and decides when to run it. A unit
  * is a `<Loading>` boundary's content, or the rows of a `<For>` past its
- * first 16. `id` is the unit's hydration id; the `_hk` attribute of every
- * element inside it starts with it.
+ * first 16. A row whose server output has text at either end, or no element,
+ * is not deferred. `id` is the unit's hydration id; the `_hk` attribute of
+ * every element inside it starts with it.
  *
  * `resume()` hydrates the whole unit. A list also takes `expired`, asked
  * after each row, and stops when it answers true; it then returns true and
@@ -2656,7 +2657,8 @@ export function hydrate(
     onError?: ClientErrorHook;
     /**
      * Opts into deferred hydration of `<Loading>` boundaries and of each
-     * `<For>`'s rows past its first 16. The root pass hydrates everything
+     * `<For>`'s rows past its first 16 (rows that start and end with an
+     * element). The root pass hydrates everything
      * else; each boundary's content and each list's remaining rows are
      * handed to this function as `resume`, to call later. Pass
      * `yieldingHydration()` to spread the work over short main-thread tasks.
@@ -2777,6 +2779,7 @@ export function hydrate(code, element, options = {}) {
   if (options.schedule) {
     heldRt = resolveHeld;
     sharedConfig.holdRange = holdRange;
+    sharedConfig.holdRows = holdRows;
   }
   sharedConfig.hydrating = true;
   if ("_SOLID_DEV_") {
@@ -3547,12 +3550,45 @@ function insertExpression(parent, value, current, marker) {
 //
 // The range runs from the first to the last tracked element keyed under the
 // id (ids are prefix-free). Text ahead of the first or after the last is
-// not recognized as the boundary's.
+// not recognized as the boundary's. A list asks `holdRows` first and holds
+// only the rows this names exactly.
 let heldRt = null;
 function holdRange(id) {
   const slot = document.createTextNode("");
   slot._$hb = id;
   return slot;
+}
+// Whether a row of the list `id` can wait as a placeholder. A held range
+// runs between elements, so a row can wait only when its server nodes start
+// and end with an element and no text sits beside them: text there could be
+// the row's own, and a pass over the region would drop it. One walk of the
+// unclaimed elements under the list answers for every row. The registry
+// holds them in document order, so a row's first is its first top-level
+// element and its last is inside its last one.
+function holdRows(id) {
+  const ends = new Map();
+  for (const [key, node] of sharedConfig.registry)
+    if (key.startsWith(id))
+      for (let n = id.length + 1; n <= key.length; n++) {
+        const prefix = key.slice(0, n);
+        const end = ends.get(prefix);
+        if (end) end[1] = node;
+        else ends.set(prefix, [node, node]);
+      }
+  return rowId => {
+    const end = ends.get(rowId);
+    if (!end) return false;
+    let before = end[0];
+    let after = end[1];
+    while (after && after.parentNode !== before.parentNode) after = after.parentNode;
+    if (!after) return false;
+    // Comments are the server's markers, not content.
+    do before = before.previousSibling;
+    while (before && before.nodeType === 8);
+    do after = after.nextSibling;
+    while (after && after.nodeType === 8);
+    return !(before && before.nodeType !== 1) && !(after && after.nodeType !== 1);
+  };
 }
 function heldRange(id, current) {
   if (!Array.isArray(current)) current = current && current.nodeType ? [current] : [];
